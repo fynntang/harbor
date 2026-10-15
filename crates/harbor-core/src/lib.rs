@@ -13,6 +13,8 @@ pub mod clone;
 pub mod environment;
 pub mod fsutil;
 pub mod icon;
+#[cfg(target_os = "macos")]
+pub mod launchd;
 pub mod lifecycle;
 pub mod model;
 pub mod process;

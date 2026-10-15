@@ -47,7 +47,9 @@ Backend diagnostics, CLI help, technical reports and system-owned menu/dialog te
 
 Changes and refresh run one at a time; failures appear as errors. App identity or version differences are flagged as needing inspection. The GUI has no `--accept-version-change`, environment-variable editor or restore button. An invalid registry entry can fail the entire list operation; this is not a repair UI.
 
-The sailboat menu provides window, copy creation, language and update controls. Closing the window keeps Harbor running in the menu bar; quitting is blocked while an operation is in progress. Client instances keep running independently. While Harbor runs, it checks the local official app every 60 seconds and checks for Harbor updates daily by default. There is no login item or launchd daemon.
+The sailboat menu provides window, copy creation, language and update controls. Closing the window keeps Harbor running in the menu bar; quitting is blocked while an operation is in progress. Client instances keep running independently. While Harbor runs, it checks the local official app every 60 seconds and checks for Harbor updates daily by default. There is no login item or persistent Harbor daemon; each new copy launch uses a one-shot launchd job.
+
+Newly started copies have their own macOS resource group, so their memory is accounted for separately from Harbor. Existing processes keep their previous attribution until you quit them normally and start them again through Harbor. This changes memory accounting, not the amount of memory used by the client or its tools/MCP servers. See [launch behavior](ARCHITECTURE.md#launch-and-versions).
 
 ## Icons
 

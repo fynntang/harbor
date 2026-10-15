@@ -1,11 +1,14 @@
 use crate::{environment, fsutil, AppInfo, Profile, Store};
 use anyhow::{bail, ensure, Context, Result};
-use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+#[cfg(test)]
+use std::process::{Child, Stdio};
+#[cfg(test)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct RunningProcess {
@@ -145,30 +148,26 @@ pub fn launch(store: &Store, name: &str, accept_version_change: bool) -> Result<
         &profile.working_directory,
         &profile.pass_env,
     )?;
-    let mut command = Command::new(&profile.executable);
-    let mut user_data = OsString::from("--user-data-dir=");
-    user_data.push(&profile.gui_home);
-    command
-        .arg(user_data)
-        .env_clear()
-        .envs(env)
-        .current_dir(&profile.working_directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log));
-    configure_detached(&mut command);
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("Launch {}; see {}", profile.name, log_path.display()))?;
-    let pid = child.id();
-    if let Some(status) = wait_for_early_exit(&mut child, Duration::from_secs(2))? {
-        bail!("App exited during startup ({status}); inspect {}. Exit 0 can also mean the launch was forwarded to another instance", log_path.display());
-    }
-    // Dropping std::process::Child does not kill it. This is a short-lived CLI:
-    // after it exits the app is reparented, just like the tested Python launcher.
+    let pid = spawn_client(&profile, env, &log_path)?;
     crate::browser::set_paused(store, &profile, false)
         .context("App started but browser registration could not be restored")?;
     Ok(LaunchResult::Started { pid })
+}
+
+fn spawn_client(
+    profile: &Profile,
+    environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    log: &Path,
+) -> Result<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::launchd::spawn(profile, environment, log)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (profile, environment, log);
+        bail!("Desktop launch requires macOS")
+    }
 }
 
 pub fn configure_detached(command: &mut Command) {
@@ -186,6 +185,7 @@ pub fn configure_detached(command: &mut Command) {
     }
 }
 
+#[cfg(test)]
 fn wait_for_early_exit(
     child: &mut Child,
     duration: Duration,

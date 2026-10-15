@@ -39,6 +39,8 @@ struct InstanceArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(name = "__exec", hide = true)]
+    InternalExec { socket: PathBuf },
     /// Copy the original app, sign the local copy, and register NEW empty data directories.
     Clone {
         name: String,
@@ -135,7 +137,7 @@ fn main() {
         libc::umask(0o077);
     }
     let cli = Cli::parse();
-    if cli.json {
+    if cli.json && !matches!(&cli.command, Commands::InternalExec { .. }) {
         json::respond(cli);
         return;
     }
@@ -146,8 +148,24 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Commands::InternalExec { socket } = &cli.command {
+        ensure!(
+            !cli.json,
+            "The internal launch command does not support JSON mode"
+        );
+        #[cfg(target_os = "macos")]
+        return harbor_core::launchd::exec_from_socket(socket);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = socket;
+            anyhow::bail!("The internal launch command is only supported on macOS");
+        }
+    }
     let store = Store::open(cli.root)?;
     match cli.command {
+        Commands::InternalExec { .. } => {
+            unreachable!("Internal launch handled before opening the store")
+        }
         Commands::Clone {
             name,
             source,
@@ -248,9 +266,10 @@ fn run(cli: Cli) -> Result<()> {
                     p.gui_home.display()
                 );
                 println!(
-                    "stdin=/dev/null; stdout/stderr={}; setsid=true",
+                    "stdin=/dev/null; stdout/stderr={}",
                     store.log_path(&name)?.display()
                 );
+                println!("Launcher: one-shot launchd task; registered working directory and filtered environment are preserved.");
                 println!(
                     "HOME/SSH/Docker remain shared. Extra env NAMES: {:?}",
                     p.pass_env
@@ -412,4 +431,52 @@ fn doctor(store: &Store, name: &str, out: &mut impl std::io::Write) -> Result<()
         "One or more app checks failed; no repairs were attempted"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn internal_exec_has_an_explicit_hidden_command() {
+        let cli = Cli::try_parse_from(["harbor", "__exec", "/private/tmp/fixture.sock"]).unwrap();
+        assert!(
+            matches!(cli.command, Commands::InternalExec { socket } if socket == std::path::Path::new("/private/tmp/fixture.sock"))
+        );
+        assert!(!cli.json);
+        assert!(Cli::try_parse_from(["harbor", "__exec"]).is_err());
+        assert!(Cli::try_parse_from([
+            "harbor",
+            "__exec",
+            "/private/tmp/fixture.sock",
+            "unexpected"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn public_help_does_not_advertise_internal_exec() {
+        let mut command = Cli::command();
+        assert!(!command.render_help().to_string().contains("__exec"));
+        assert!(!command.render_long_help().to_string().contains("__exec"));
+    }
+
+    #[test]
+    fn internal_exec_rejects_json_before_opening_a_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("must-not-be-created");
+        let cli = Cli::try_parse_from([
+            "harbor",
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+            "__exec",
+            "/private/tmp/fixture.sock",
+        ])
+        .unwrap();
+        let error = run(cli).unwrap_err();
+        assert!(error.to_string().contains("does not support JSON mode"));
+        assert!(!root.exists());
+    }
 }

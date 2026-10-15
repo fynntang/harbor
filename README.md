@@ -34,6 +34,8 @@ The GUI can create, update, start, stop and delete copies, inspect their status 
 
 Closing the window keeps Harbor running in the menu bar; quitting Harbor leaves client copies running. Choose English or 简体中文 in the toolbar or menus; the choice is saved. Backend diagnostics and system dialogs retain their original or system language.
 
+Newly started copies have their own macOS resource group, so their memory is accounted for separately from Harbor; this does not reduce the client or its tools' actual memory use.
+
 ### Run from source
 
 You need macOS 14+, Rust 1.89+ with Cargo, Swift 6+ with the macOS SDK, Bash and Python 3. Run from the repository root:

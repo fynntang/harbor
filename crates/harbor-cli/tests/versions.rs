@@ -2,12 +2,16 @@ use harbor_core::{fsutil, AppInfo, Store};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::process::{Command, Output};
 
 struct Fixture {
     _temp: tempfile::TempDir,
     store: Store,
     app: PathBuf,
     marker: PathBuf,
+    #[cfg(target_os = "macos")]
+    cli: PathBuf,
 }
 
 impl Fixture {
@@ -23,11 +27,31 @@ impl Fixture {
         let executable = app.join("Contents/MacOS/ChatGPT");
         fs::write(&executable, "#!/bin/sh\n: > mock-started\nexit 0\n").unwrap();
         fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(target_os = "macos")]
+        let cli = {
+            // Keep launchd's executable stable while other tests or builds use
+            // target/debug/harbor, and give this synthetic copy a fresh signature.
+            let copy = base.join("harbor");
+            fs::copy(env!("CARGO_BIN_EXE_harbor"), &copy).unwrap();
+            let signed = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&copy)
+                .output()
+                .unwrap();
+            assert!(
+                signed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&signed.stderr)
+            );
+            copy
+        };
         let fixture = Self {
             _temp: temp,
             store: Store { root, home },
             app,
             marker,
+            #[cfg(target_os = "macos")]
+            cli,
         };
         fixture.write_plist("1.0", "100");
         fixture
@@ -55,6 +79,27 @@ impl Fixture {
 
     fn manifest(&self) -> PathBuf {
         self.store.profile_dir("work").unwrap().join("profile.json")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start(&self, accept_version_change: bool) -> Output {
+        let mut command = Command::new(&self.cli);
+        command
+            .env("HOME", &self.store.home)
+            .arg("--root")
+            .arg(&self.store.root)
+            .args(["start", "work"]);
+        if accept_version_change {
+            command.arg("--accept-version-change");
+        }
+        command.output().unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_error(&self, accept_version_change: bool) -> String {
+        let output = self.start(accept_version_change);
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
     }
 }
 
@@ -101,42 +146,18 @@ fn missing_or_invalid_versions_are_rejected_before_registration() {
 #[cfg(target_os = "macos")]
 fn assert_mock_started(f: &Fixture, accept_version_change: bool) {
     // An intentional early exit proves that the real launch path reached this
-    // test-owned executable. A slow host may outlast launch's two-second check;
-    // in that case, reap only the child that this test just launched.
-    match harbor_core::process::launch(&f.store, "work", accept_version_change) {
-        Err(error) => assert!(
-            error.to_string().contains("App exited during startup"),
-            "{error:#}"
-        ),
-        Ok(harbor_core::LaunchResult::Started { pid }) => {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let mut status = 0;
-            loop {
-                // SAFETY: pid is this test's child, and status is writable.
-                let reaped =
-                    unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
-                if reaped == pid as libc::pid_t {
-                    assert!(libc::WIFEXITED(status));
-                    assert_eq!(libc::WEXITSTATUS(status), 0);
-                    break;
-                }
-                assert_eq!(reaped, 0, "Could not wait for the mock child");
-                if std::time::Instant::now() >= deadline {
-                    // SAFETY: the unreaped child is still owned by this test.
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                        libc::waitpid(pid as libc::pid_t, &mut status, 0);
-                    }
-                    panic!("Mock executable did not exit");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-        Ok(harbor_core::LaunchResult::AlreadyRunning { .. }) => {
-            panic!("Unexpected existing mock process")
-        }
-    }
-    assert!(f.marker.exists());
+    // test-owned executable. The CLI must provide launchd's hidden exec entry;
+    // launchd owns and reaps the mock process rather than this test harness.
+    let error = f.start_error(accept_version_change);
+    let log = fs::read_to_string(f.store.log_path("work").unwrap()).unwrap_or_default();
+    assert!(
+        error.contains("App exited during startup"),
+        "{error}\nSynthetic launch log: {log}"
+    );
+    assert!(
+        f.marker.exists(),
+        "Mock marker missing; {error}\nSynthetic launch log: {log}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -155,9 +176,7 @@ fn short_version_or_build_change_requires_explicit_acceptance() {
         f.store.create("work", &f.app, None, vec![]).unwrap();
         let before = fs::read(f.manifest()).unwrap();
         f.write_plist(version, build);
-        let error = harbor_core::process::launch(&f.store, "work", false)
-            .unwrap_err()
-            .to_string();
+        let error = f.start_error(false);
         assert!(error.contains("App version changed"), "{error}");
         assert!(!f.marker.exists());
         assert_mock_started(&f, true);
@@ -178,9 +197,7 @@ fn legacy_profile_loads_but_requires_explicit_version_acceptance() {
     fs::write(f.manifest(), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
     let before = fs::read(f.manifest()).unwrap();
     assert!(f.store.load("work").is_ok());
-    let error = harbor_core::process::launch(&f.store, "work", false)
-        .unwrap_err()
-        .to_string();
+    let error = f.start_error(false);
     assert!(error.contains("build number"), "{error}");
     assert!(!f.marker.exists());
     assert_mock_started(&f, true);
@@ -208,9 +225,7 @@ fn acceptance_does_not_bypass_invalid_current_versions_or_changed_identity() {
             dict.remove(field);
         }
         plist.to_file_xml(f.plist()).unwrap();
-        let error = harbor_core::process::launch(&f.store, "work", true)
-            .unwrap_err()
-            .to_string();
+        let error = f.start_error(true);
         if field == "CFBundleIdentifier" {
             assert!(error.contains("App identity changed"), "{error}");
         } else {

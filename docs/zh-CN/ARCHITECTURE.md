@@ -61,7 +61,11 @@ Profile 记录应用/可执行路径/ID、短版本/构建号、两个数据路�
 
 [process.rs](../../crates/harbor-core/src/process.rs) 取得注册锁，重新验证路径、当前身份和版本，再比较当前进程命令行。恰好一个可执行路径匹配、GUI 参数完全符合预期的进程会被复用。相同可执行文件的其他参数被视为冲突。这种比较不是经过认证的身份或账号检查。
 
-新启动时清空/重建环境，设置工作目录，stdin 指向 `/dev/null`，stdout/stderr 追加到 `launch.log`，并在 `pre_exec` 中用 `setsid` 新建会话。观察两秒内是否早退，包括退出码 0。通过该时间窗不证明窗口、登录或数据隔离正常。之后没有监督进程持续监控客户端。
+在 macOS 上新启动时，[launchd.rs](../../crates/harbor-core/src/launchd.rs) 创建一次性 launchd 任务，设置 `LaunchOnlyOnce=true`、`KeepAlive=false` 和 `AbandonProcessGroup=true`。任务先启动 CLI 的隐藏入口 `__exec`，再用 `exec` 在同一 PID 中替换为客户端，使其拥有独立的 macOS 资源组（coalition）。客户端保留登记的工作目录、按允许名单重建的环境，stdin 指向 `/dev/null`，stdout/stderr 追加到 `launch.log`。
+
+启动配置（含环境变量值）通过私有 0700 临时目录中的本机 Unix socket 传递，不将环境变量值写入任务 plist 或进程参数。plist 在加载后删除，socket 和临时目录在启动后移除。客户端退出后，launchd 自动注销该一次性任务。Harbor 不安装登录启动项或常驻监督程序。
+
+Harbor 观察两秒内是否早退，包括退出码 0。通过该时间窗不证明窗口、登录或数据隔离正常。复用已运行的进程不会改变其资源归属；正常退出后再次通过 Harbor 启动，才会使用新的归属方式。分开统计不会减少客户端或 MCP 工具的实际内存占用。
 
 身份变化、当前版本/构建号无效始终阻止启动。短版本/构建号变化或旧登记缺少构建号，会阻止启动，除非该次调用带 `--accept-version-change`。例外不更新清单、不验证版本一定更新，也不迁移数据库。`start` 不执行签名验证，`doctor` 执行。`start --dry-run` 仅校验登记路径和显示路由，不做完整 AppInfo/版本/签名/运行时检查。
 
