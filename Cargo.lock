@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-cli"
-version = "26.10.151607"
+version = "26.12.141427"
 dependencies = [
  "anyhow",
  "clap",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "harbor-core"
-version = "26.10.151607"
+version = "26.12.141427"
 dependencies = [
  "anyhow",
  "libc",

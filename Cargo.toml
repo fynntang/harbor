@@ -3,7 +3,7 @@ members = ["crates/harbor-core", "crates/harbor-cli"]
 resolver = "2"
 
 [workspace.package]
-version = "26.10.151607"
+version = "26.12.141427"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"

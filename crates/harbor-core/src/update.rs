@@ -183,24 +183,45 @@ pub(crate) fn preserve_icons(previous: &Path, staged: &Path) -> Result<()> {
     ] {
         let source = previous.join("Contents/Resources").join(file);
         let destination = staged.join("Contents/Resources").join(file);
-        for path in [&source, &destination] {
-            ensure!(
-                fs::symlink_metadata(path)?.is_file(),
-                "Unsupported icon layout or symlink: {file}"
-            );
-        }
+        let metadata = fs::symlink_metadata(&source)
+            .with_context(|| format!("Inspect existing custom icon: {}", source.display()))?;
         ensure!(
-            fs::metadata(&source)?.len() <= 16 * 1024 * 1024,
-            "Existing icon is unexpectedly large"
+            metadata.is_file(),
+            "Unsupported icon layout or symlink: {}",
+            source.display()
         );
         ensure!(
-            source.canonicalize()?.starts_with(previous.canonicalize()?)
-                && destination
+            metadata.len() <= 16 * 1024 * 1024,
+            "Existing icon is unexpectedly large: {file}"
+        );
+        ensure!(
+            source.canonicalize()?.starts_with(previous.canonicalize()?),
+            "Icon path resolves outside its app: {}",
+            source.display()
+        );
+        if file == "icon-chatgpt.icns" {
+            icon::copy_icns(&source, staged)?;
+        } else {
+            ensure!(
+                fs::symlink_metadata(&destination)
+                    .with_context(|| format!(
+                        "Inspect update icon destination: {}",
+                        destination.display()
+                    ))?
+                    .is_file(),
+                "Unsupported icon layout or symlink: {}",
+                destination.display()
+            );
+            ensure!(
+                destination
                     .canonicalize()?
                     .starts_with(staged.canonicalize()?),
-            "Icon path resolves outside its app"
-        );
-        fs::copy(source, destination)?;
+                "Icon path resolves outside its app: {}",
+                destination.display()
+            );
+            fs::copy(&source, &destination)
+                .with_context(|| format!("Preserve custom icon: {file}"))?;
+        }
     }
     let path = staged.join("Contents/Info.plist");
     let mut info = plist::Value::from_file(&path)?;
@@ -233,6 +254,101 @@ mod tests {
             .to_file_xml(old.join("Contents/Info.plist"))
             .unwrap();
         preserve_icons(&old, &temp.path().join("New.app")).unwrap();
+    }
+
+    fn custom_icon_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("Old.app");
+        let new = temp.path().join("New.app");
+        for app in [&old, &new] {
+            fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert(
+                "CFBundleIconFile".into(),
+                if app == &old {
+                    "icon-chatgpt.icns"
+                } else {
+                    "electron.icns"
+                }
+                .into(),
+            );
+            plist::Value::Dictionary(info)
+                .to_file_xml(app.join("Contents/Info.plist"))
+                .unwrap();
+            for file in [
+                "icon-chatgpt.png",
+                "icon-codex-light.png",
+                "icon-codex-dark-color.png",
+                "chatgptTemplate.png",
+                "chatgptTemplate@2x.png",
+            ] {
+                fs::write(
+                    app.join("Contents/Resources").join(file),
+                    if app == &old { b"custom" } else { b"source" },
+                )
+                .unwrap();
+            }
+        }
+        fs::write(
+            old.join("Contents/Resources/icon-chatgpt.icns"),
+            b"icns-custom",
+        )
+        .unwrap();
+        (temp, old, new)
+    }
+
+    #[test]
+    fn custom_icon_update_creates_icns_missing_from_new_official_layout() {
+        let (_temp, old, new) = custom_icon_fixture();
+        preserve_icons(&old, &new).unwrap();
+        for file in [
+            "icon-chatgpt.png",
+            "icon-chatgpt.icns",
+            "icon-codex-light.png",
+            "icon-codex-dark-color.png",
+            "chatgptTemplate.png",
+            "chatgptTemplate@2x.png",
+        ] {
+            assert_eq!(
+                fs::read(old.join("Contents/Resources").join(file)).unwrap(),
+                fs::read(new.join("Contents/Resources").join(file)).unwrap()
+            );
+        }
+        let info = plist::Value::from_file(new.join("Contents/Info.plist")).unwrap();
+        assert_eq!(
+            info.as_dictionary().unwrap()["CFBundleIconFile"].as_string(),
+            Some("icon-chatgpt.icns")
+        );
+    }
+
+    #[test]
+    fn missing_required_icon_reports_its_file_name() {
+        for (from_old, file) in [(true, "icon-chatgpt.icns"), (false, "icon-codex-light.png")] {
+            let (_temp, old, new) = custom_icon_fixture();
+            let app = if from_old { &old } else { &new };
+            fs::remove_file(app.join("Contents/Resources").join(file)).unwrap();
+            let error = format!("{:#}", preserve_icons(&old, &new).unwrap_err());
+            assert!(error.contains(file), "{error}");
+        }
+    }
+
+    #[test]
+    fn custom_icon_update_rejects_existing_and_broken_icns_symlinks() {
+        use std::os::unix::fs::symlink;
+        for existing_target in [true, false] {
+            let (temp, old, new) = custom_icon_fixture();
+            let outside = temp.path().join("outside.icns");
+            if existing_target {
+                fs::write(&outside, b"external-sentinel").unwrap();
+            }
+            symlink(&outside, new.join("Contents/Resources/icon-chatgpt.icns")).unwrap();
+            assert!(preserve_icons(&old, &new).is_err());
+            if existing_target {
+                assert_eq!(fs::read(&outside).unwrap(), b"external-sentinel");
+            } else {
+                assert!(!outside.exists());
+            }
+        }
     }
 
     #[test]

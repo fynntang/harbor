@@ -3,6 +3,7 @@ use crate::{clone, fsutil, process, AppInfo, Profile, Store};
 use anyhow::{ensure, Context, Result};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -61,7 +62,6 @@ pub fn set_icon(store: &Store, name: &str, image: &Path, tray_image: Option<&Pat
     // This adapter covers the current production app and its runtime Dock icon choices.
     for file in [
         "icon-chatgpt.png",
-        "icon-chatgpt.icns",
         "icon-codex-light.png",
         "icon-codex-dark-color.png",
     ] {
@@ -117,8 +117,8 @@ pub fn set_icon(store: &Store, name: &str, image: &Path, tray_image: Option<&Pat
     ] {
         resize(&source_png, &resources.join(file), 1024)?;
     }
-    fs::copy(&icns, resources.join("icon-chatgpt.icns"))?;
-    // Reuse an existing regular icon file: never follow a preexisting new-name symlink.
+    copy_icns(&icns, &prepared)?;
+    // The generated container may be new; existing paths must never be symlinks.
     let info_path = prepared.join("Contents/Info.plist");
     let mut info = plist::Value::from_file(&info_path)?;
     patch_info(info.as_dictionary_mut().context("Invalid Info.plist")?);
@@ -159,6 +159,57 @@ pub fn set_icon(store: &Store, name: &str, image: &Path, tray_image: Option<&Pat
         }
         return Err(error);
     }
+    Ok(())
+}
+
+/// New vendor layouts may omit this Harbor-generated container. Never follow a symlink.
+pub(crate) fn copy_icns(source: &Path, app: &Path) -> Result<()> {
+    let resources = app.join("Contents/Resources");
+    ensure!(
+        fs::symlink_metadata(&resources)
+            .with_context(|| format!("Inspect icon resources: {}", resources.display()))?
+            .file_type()
+            .is_dir()
+            && resources.canonicalize()?.starts_with(app.canonicalize()?),
+        "Unsupported icon resources directory: {}",
+        resources.display()
+    );
+    let destination = resources.join("icon-chatgpt.icns");
+    let mut input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)
+        .with_context(|| format!("Read custom icon: {}", source.display()))?;
+    let metadata = input.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= 16 * 1024 * 1024,
+        "Unsupported custom icon: {}",
+        source.display()
+    );
+    let mut options = fs::OpenOptions::new();
+    options.write(true).custom_flags(libc::O_NOFOLLOW);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "Unsupported icon layout or symlink: {}",
+                destination.display()
+            );
+            options.truncate(true);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            options.create_new(true).mode(0o600);
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Inspect custom icon: {}", destination.display()))
+        }
+    }
+    let mut output = options
+        .open(&destination)
+        .with_context(|| format!("Write custom icon: {}", destination.display()))?;
+    std::io::copy(&mut input, &mut output)
+        .with_context(|| format!("Copy custom icon: {}", destination.display()))?;
     Ok(())
 }
 
@@ -411,6 +462,33 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".harbor-icon-")));
         }
+        #[test]
+        fn first_icon_change_creates_container_when_official_layout_omits_it() {
+            let fixture = Fixture::new();
+            let resources = fixture.profile.app_bundle.join("Contents/Resources");
+            fs::remove_file(resources.join("icon-chatgpt.icns")).unwrap();
+            clone::checked(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--entitlements"])
+                    .arg(fixture.store.home.join("entitlements.plist"))
+                    .arg(&fixture.profile.app_bundle),
+                "Sign new-layout fixture",
+            )
+            .unwrap();
+            set_icon(&fixture.store, "work", &fixture.png, Some(&fixture.png)).unwrap();
+            verify(&fixture.profile.app_bundle).unwrap();
+            assert!(fs::read(resources.join("icon-chatgpt.icns"))
+                .unwrap()
+                .starts_with(b"icns"));
+            let info =
+                plist::Value::from_file(fixture.profile.app_bundle.join("Contents/Info.plist"))
+                    .unwrap();
+            assert_eq!(
+                info.as_dictionary().unwrap()["CFBundleIconFile"].as_string(),
+                Some("icon-chatgpt.icns")
+            );
+        }
+
         #[test]
         fn running_instance_rejects_changes_without_touching_bundle() {
             let fixture = Fixture::new();
